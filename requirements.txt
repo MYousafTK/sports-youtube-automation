@@ -1,0 +1,42 @@
+# ============================================================
+#  FOOTBALL AI CHANNEL - Python Dependencies
+#  Install all with: pip install -r requirements.txt
+# ============================================================
+
+# ── News Scraping ────────────────────────────────────────────
+feedparser==6.0.11          # RSS feed parser - free
+requests==2.31.0            # HTTP requests
+beautifulsoup4==4.12.3      # HTML parsing for article cleanup
+lxml==5.1.0                 # Fast XML/HTML parser
+
+# ── AI Script Generation ─────────────────────────────────────
+# (No extra packages needed - uses Groq/Gemini REST APIs directly)
+
+# ── Text to Speech (Free) ───────────────────────────────────
+edge-tts==6.1.10            # Microsoft TTS - completely free, best quality
+gtts==2.5.1                 # Google TTS - fallback, completely free
+
+# ── Video & Image Processing ────────────────────────────────
+moviepy==1.0.3              # Video editing
+Pillow==10.2.0              # Image creation and manipulation
+numpy==1.26.4               # Required by moviepy
+imageio==2.34.0             # Image I/O for moviepy
+imageio-ffmpeg==0.4.9       # FFmpeg wrapper for moviepy
+
+# ── Audio Processing ─────────────────────────────────────────
+pydub==0.25.1               # Audio duration detection
+
+# ── YouTube Upload ───────────────────────────────────────────
+google-api-python-client==2.114.0
+google-auth-httplib2==0.2.0
+google-auth-oauthlib==1.2.0
+
+# ── Vertex AI / Veo ─────────────────────────────────────────
+google-auth==2.29.0             # ADC token for Veo REST calls
+google-cloud-storage==2.16.0    # GCS URI video download from Veo
+
+# ── Scheduling ───────────────────────────────────────────────
+schedule==1.2.1             # Simple job scheduler
+
+# ── Utilities ────────────────────────────────────────────────
+python-dotenv==1.0.1        # Optional: load .env files

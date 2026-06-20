@@ -1,0 +1,60 @@
+
+:root {
+  --primary-neon: #C6FF00;
+  --primary-glow: #A8FF00;
+  --primary-dark: #7CB300;
+
+  --black: #0A0A0A;
+  --dark-gray: #121212;
+  --surface: #1A1A0A;
+  --surface-light: #252525;
+
+  --text-primary: #FFFFFF;
+  --text-secondary: #B0B0B0;
+  --text-muted: #7A7A7A;
+
+  --silver: #E5E5E5;
+  --metallic: #C0C0C0;
+  --border: #2E2E2E;
+
+  --gradient-primary: linear-gradient(
+    135deg,
+    #C6FF00 0%,
+    #A8FF00 50%,
+    #7CB300 100%
+  );
+
+  --gradient-dark: linear-gradient(
+    180deg,
+    #0A0A0A 0%,
+    #121212 100%
+  );
+
+  --shadow-neon:
+    0 0 10px rgba(198,255,0,.5),
+    0 0 20px rgba(198,255,0,.3),
+    0 0 40px rgba(198,255,0,.2);
+}
+
+body {
+  background: #0A0A0A;
+  color: #FFFFFF;
+  font-family: Inter, sans-serif;
+}
+
+.btn-primary {
+  background: var(--primary-neon);
+  color: #000;
+  border-radius: 12px;
+  box-shadow: var(--shadow-neon);
+}
+
+.card {
+  background: #121212;
+  border: 1px solid #252525;
+  border-radius: 16px;
+}
+
+.card:hover {
+  border-color: var(--primary-neon);
+}
