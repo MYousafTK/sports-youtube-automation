@@ -47,7 +47,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-from config import VIDEOS_PER_DAY, UPLOAD_TIMES, AUTO_UPLOAD, OUTPUT_DIR, YOUTUBE_CLIENT_SECRET_FILE
+from config import (VIDEOS_PER_DAY, UPLOAD_TIMES, AUTO_UPLOAD, OUTPUT_DIR,
+                    YOUTUBE_CLIENT_SECRET_FILE, VEO_CLIPS_MAX)
 
 
 # ── Output housekeeping ────────────────────────────────────────────────────────
@@ -113,52 +114,58 @@ from modules.caption_generator import CaptionGenerator
 from modules.youtube_uploader import YouTubeUploader
 
 
-def run_pipeline(dry_run=False):
-    """Run the complete video creation pipeline"""
+def run_pipeline(dry_run=False, video_type="news"):
+    """Run the complete longform video creation pipeline.
 
-    banner = """
+    video_type: "news"  — breaking/trending news, uses FanOrbit intro jingle
+                "story" — deep-dive analysis/feature, direct video start
+    """
+
+    banner = f"""
 ╔══════════════════════════════════════════════╗
-║     ⚽ FOOTBALL AI PIPELINE STARTING ⚽      ║
+║     ⚽ FANORBIT PIPELINE [{video_type.upper():^5}] STARTING ⚽      ║
 ╚══════════════════════════════════════════════╝"""
     logger.info(banner)
 
-    # Generate unique video ID
-    video_id = f"football_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    video_id = f"fanorbit_{video_type}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     logger.info(f"📋 Video ID: {video_id}")
 
-    results = {"video_id": video_id, "success": False}
+    results = {"video_id": video_id, "success": False, "video_type": video_type}
 
     try:
         # ─────────────────────────────────────────
-        # STEP 1: Scrape News
+        # STEP 1: Scrape + Filter → pick top story
         # ─────────────────────────────────────────
         scraper = FootballNewsScraper()
-        stories = scraper.get_top_stories(count=5)
+        raw_stories = scraper.get_top_stories(count=10)
 
-        if not stories:
+        if not raw_stories:
             logger.error("❌ No stories found! Check RSS feeds.")
             return results
 
-        results["stories_count"] = len(stories)
-
-        # ─────────────────────────────────────────
-        # STEP 1b: AI News Filtering
-        # ─────────────────────────────────────────
         news_filter = NewsFilter()
-        stories = news_filter.filter_and_rank(stories, count=5)
+        ranked = news_filter.filter_and_rank(raw_stories, count=5)
+
+        # Story type: pick 2nd-ranked for variety if available
+        primary_story = ranked[1] if video_type == "story" and len(ranked) > 1 else ranked[0]
+        stories = [primary_story]  # single story for longform
+        results["stories_count"] = 1
+        logger.info(f"  📰 Selected: {primary_story['title'][:70]}")
 
         # ─────────────────────────────────────────
-        # STEP 2: Generate Script
+        # STEP 2: Generate Longform Script (~2000 words)
         # ─────────────────────────────────────────
         script_gen = ScriptGenerator()
-        script_data = script_gen.generate(stories)
+        script_data = script_gen.generate_longform(primary_story, video_type=video_type)
 
         if not script_data:
             logger.error("❌ Script generation failed! Check AI API keys.")
             return results
 
+        section_queries = script_data.get("section_queries", [])
         results["title"] = script_data["title"]
         logger.info(f"\n  📌 VIDEO TITLE: {script_data['title']}")
+        logger.info(f"  📋 Sections: {len(section_queries)}")
 
         # ─────────────────────────────────────────
         # STEP 3: Generate Voiceover
@@ -173,12 +180,21 @@ def run_pipeline(dry_run=False):
         results["audio_path"] = audio_path
 
         # ─────────────────────────────────────────
-        # STEP 4: Generate Images
+        # STEP 4: Generate Media (section-aware, longform)
         # ─────────────────────────────────────────
         img_gen = ImageGenerator()
-        media_items = img_gen.generate_batch(stories, video_id, count=6)
-        thumbnail_path = img_gen.generate_thumbnail(script_data["title"], video_id)
 
+        if section_queries:
+            media_items = img_gen.generate_longform_batch(
+                section_queries, primary_story, video_id,
+                veo_count=VEO_CLIPS_MAX
+            )
+        else:
+            # Fallback if AI didn't produce section queries
+            logger.warning("  No section queries — using legacy batch (6 clips)")
+            media_items = img_gen.generate_batch(stories, video_id, count=6)
+
+        thumbnail_path = img_gen.generate_thumbnail(script_data["title"], video_id)
         results["images_count"] = len(media_items)
 
         # ─────────────────────────────────────────
@@ -187,7 +203,8 @@ def run_pipeline(dry_run=False):
         assembler = VideoAssembler()
         video_paths = assembler.create_video(
             media_items, audio_path,
-            script_data["title"], stories, video_id
+            script_data["title"], stories, video_id,
+            video_type=video_type
         )
 
         if not video_paths or not video_paths.get("main"):
@@ -198,7 +215,7 @@ def run_pipeline(dry_run=False):
         results["video_paths"] = video_paths
 
         # ─────────────────────────────────────────
-        # STEP 5b: Burn Captions (on final, BEFORE intro so timing is correct)
+        # STEP 5b: Burn Captions
         # ─────────────────────────────────────────
         caption_gen = CaptionGenerator()
         captioned_main, srt_path = caption_gen.generate(
@@ -208,10 +225,11 @@ def run_pipeline(dry_run=False):
             video_paths["srt"] = srt_path
 
         # ─────────────────────────────────────────
-        # STEP 5c: Add FanOrbit intro + outro AFTER captions
+        # STEP 5c: Add intro/outro (news=intro+outro, story=outro only)
         # ─────────────────────────────────────────
-        logger.info("  Adding FanOrbit intro/outro...")
-        branded_path = assembler._add_intro_outro(captioned_main, video_id)
+        logger.info(f"  Adding {'intro + outro' if video_type == 'news' else 'outro only'}...")
+        branded_path = assembler._add_intro_outro(captioned_main, video_id,
+                                                   video_type=video_type)
         video_paths["main"] = branded_path
 
         # ─────────────────────────────────────────
@@ -296,29 +314,31 @@ def run_pipeline(dry_run=False):
 
 
 def run_scheduler():
-    """Run pipeline on schedule - 2 videos per day"""
-    logger.info(f"⏰ Scheduler started — {VIDEOS_PER_DAY} videos/day at {UPLOAD_TIMES}")
+    """Run 2 videos/day: news at first slot, story at second slot."""
+    logger.info(f"⏰ Scheduler started — news @ {UPLOAD_TIMES[0]}, "
+                f"story @ {UPLOAD_TIMES[1] if len(UPLOAD_TIMES) > 1 else UPLOAD_TIMES[0]}")
 
-    for upload_time in UPLOAD_TIMES:
-        schedule.every().day.at(upload_time).do(run_pipeline)
-        logger.info(f"  📅 Scheduled for {upload_time}")
+    schedule.every().day.at(UPLOAD_TIMES[0]).do(run_pipeline, video_type="news")
+    if len(UPLOAD_TIMES) > 1:
+        schedule.every().day.at(UPLOAD_TIMES[1]).do(run_pipeline, video_type="story")
 
     logger.info("  🟢 Scheduler running... Press Ctrl+C to stop\n")
-
     while True:
         schedule.run_pending()
         time.sleep(60)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Football AI YouTube Channel Pipeline")
+    parser = argparse.ArgumentParser(description="FanOrbit Football YouTube Pipeline")
     parser.add_argument("--dry-run", action="store_true",
                         help="Run without uploading to YouTube")
     parser.add_argument("--schedule", action="store_true",
-                        help="Run on automatic schedule (2x/day)")
+                        help="Run on automatic schedule (news @ 09:00, story @ 18:00)")
+    parser.add_argument("--video-type", choices=["news", "story"], default="news",
+                        help="Video format: 'news' (breaking) or 'story' (deep-dive analysis)")
     args = parser.parse_args()
 
     if args.schedule:
         run_scheduler()
     else:
-        run_pipeline(dry_run=args.dry_run)
+        run_pipeline(dry_run=args.dry_run, video_type=args.video_type)

@@ -15,7 +15,7 @@ CREDENTIALS_PATH = r"C:\Users\ST\AppData\Roaming\gcloud\application_default_cred
 PROJECT_ID       = "erudite-realm-499409-r7"
 LOCATION         = "us-central1"
 MODEL            = "veo-3.1-generate-001"   # try this first; fallback below
-OUTPUT_FILE      = "output/test_veo_football.mp4"
+OUTPUT_FILE      = "output/test_veo_football1.mp4"
 
 PROMPT = (
     "A dramatic football match in a packed stadium at night. "

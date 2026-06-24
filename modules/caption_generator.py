@@ -128,7 +128,7 @@ class CaptionGenerator:
         ]
         logger.info("  Burning captions into video...")
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
         except subprocess.TimeoutExpired:
             logger.warning("  ⚠️ Caption burn timed out")
             return False

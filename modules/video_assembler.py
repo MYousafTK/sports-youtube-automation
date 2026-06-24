@@ -242,8 +242,8 @@ class VideoAssembler:
             cmd += ["-i", lt]
 
         # Build filter_complex
-        # Scale logo to 130px wide, place top-right
-        fc = "[2:v]scale=130:-1[logo_s];[0:v][logo_s]overlay=W-w-20:20:format=auto[vlogo];"
+        # Scale logo to 130px wide, place bottom-right
+        fc = "[2:v]scale=130:-1[logo_s];[0:v][logo_s]overlay=W-w-20:H-h-20:format=auto[vlogo];"
         # logo + sub bug (8s → 14s)
         fc += "[vlogo][3:v]overlay=20:H-h-110:enable='between(t,8,14)':format=auto[vsub];"
         # lower thirds
@@ -483,20 +483,23 @@ class VideoAssembler:
     # ─────────────────────────────────────────
     # Wrap with FanOrbit intro + outro
     # ─────────────────────────────────────────
-    def _add_intro_outro(self, main_video, video_id):
-        """Prepend FanOrbit intro (if asset exists) and append 2s outro."""
+    def _add_intro_outro(self, main_video, video_id, video_type="news"):
+        """Prepend FanOrbit intro (news only) and append 2s outro (both types)."""
         ffmpeg, _ = _get_ffmpeg()
         parts = []
 
-        # Intro
-        for name in ["FanOrbit-Intro.mp4", "FanOrbit-Intro-fixed.mp4"]:
-            src = os.path.join(ASSETS_DIR, name)
-            if os.path.exists(src):
-                norm = os.path.join(OUTPUT_DIR, f"{video_id}_intro_norm.mp4")
-                if self._normalize_for_concat(src, norm):
-                    parts.append(norm)
-                    logger.info(f"  FanOrbit intro added: {name}")
-                break
+        # Intro — news only
+        if video_type == "news":
+            for name in ["FanOrbit-Intro.mp4", "FanOrbit-Intro-fixed.mp4"]:
+                src = os.path.join(ASSETS_DIR, name)
+                if os.path.exists(src):
+                    norm = os.path.join(OUTPUT_DIR, f"{video_id}_intro_norm.mp4")
+                    if self._normalize_for_concat(src, norm):
+                        parts.append(norm)
+                        logger.info(f"  FanOrbit intro added: {name}")
+                    break
+        else:
+            logger.info("  Story video: skipping intro — content starts immediately")
 
         parts.append(main_video)
 
@@ -509,32 +512,41 @@ class VideoAssembler:
         if len(parts) == 1:
             return main_video  # nothing to prepend/append
 
-        # Use concat filter (handles mixed audio properties safely)
+        # Use concat demuxer (-c copy, no re-encode) — fast and avoids Windows pipe hang.
+        # All parts are normalized to same codec/resolution, so copy is safe.
         branded = os.path.join(OUTPUT_DIR, f"{video_id}_branded.mp4")
-        n = len(parts)
-        filter_str = (
-            "".join(f"[{i}:v][{i}:a]" for i in range(n)) +
-            f"concat=n={n}:v=1:a=1[vout][aout]"
-        )
-        cmd = [ffmpeg, "-y"]
-        for p in parts:
-            cmd += ["-i", p]
-        cmd += [
-            "-filter_complex", filter_str,
-            "-map", "[vout]", "-map", "[aout]",
-            "-c:v", "libx264", "-preset", "fast", "-crf", "26",
-            "-c:a", "aac", "-b:a", "192k",
+        concat_list = os.path.join(OUTPUT_DIR, f"{video_id}_outro_concat.txt")
+        with open(concat_list, "w") as f:
+            for p in parts:
+                f.write(f"file '{os.path.abspath(p).replace(chr(92), '/')}'\n")
+
+        cmd = [
+            ffmpeg, "-y",
+            "-f", "concat", "-safe", "0",
+            "-i", concat_list,
+            "-c", "copy",
             "-movflags", "+faststart",
             branded
         ]
-        logger.info(f"  Joining intro + main + outro ({n} parts)...")
+        logger.info(f"  Joining {len(parts)} parts (copy mode)...")
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
-        except subprocess.TimeoutExpired:
-            logger.warning("  ⚠️ Intro/outro concat timed out — using main video")
-            return main_video
+            # Use DEVNULL for output — avoids Windows pipe-drain hang after timeout
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+            try:
+                proc.communicate(timeout=120)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                logger.warning("  ⚠️ Intro/outro concat timed out")
+        except Exception as e:
+            logger.warning(f"  ⚠️ Intro/outro concat error: {e}")
 
-        # Cleanup temp parts (not main_video)
+        # Cleanup temp parts (not main_video) and concat list
+        try:
+            os.remove(concat_list)
+        except Exception:
+            pass
         for p in parts:
             if p != main_video:
                 try:
@@ -542,39 +554,36 @@ class VideoAssembler:
                 except Exception:
                     pass
 
-        if r.returncode == 0 and os.path.exists(branded):
+        if os.path.exists(branded) and os.path.getsize(branded) > 1024:
             mb = os.path.getsize(branded) / (1024 * 1024)
             logger.info(f"  ✅ Branded video: {branded} ({mb:.1f} MB)")
             return branded
-        logger.warning(f"  ⚠️ Intro/outro failed: {r.stderr[-300:]} — using main video")
+        logger.warning("  ⚠️ Intro/outro failed — using main video")
         return main_video
 
     # ─────────────────────────────────────────
     # MAIN entry point
     # ─────────────────────────────────────────
-    def create_video(self, media_items, audio_path, title, stories, video_id):
+    def create_video(self, media_items, audio_path, title, stories, video_id,
+                      video_type="news"):
         """
-        media_items: list of (path, is_video, story) from ImageGenerator.generate_batch()
+        media_items: list of (path, is_video, story) from ImageGenerator.generate_*_batch()
+        video_type: "news" (title card) or "story" (direct video start, no title card)
         Returns dict: {"main": ..., "shorts": ...}
         """
-        logger.info("\n🎬 STEP 5: Assembling Video...")
+        logger.info(f"\n🎬 STEP 5: Assembling Video [{video_type}]...")
         ffmpeg, _ = _get_ffmpeg()
 
-        # ── 1. Title card ────────────────────────────────────────────
-        logger.info("  Creating broadcast title card...")
-        tc_img  = os.path.join(OUTPUT_DIR, f"{video_id}_tc.jpg")
-        tc_clip = os.path.join(OUTPUT_DIR, f"{video_id}_tc.mp4")
-        self._make_title_card(title, stories, tc_img)
-        self._image_to_clip(tc_img, tc_clip, TITLE_CARD_SEC)
+        # ── 1. Title card (news only) ────────────────────────────────
+        clips = []
+        story_start_times = []
+        current_t = 0
+
+        # No title card — all video types start directly with real footage
+        logger.info("  Direct video start (no title card)")
 
         # ── 2. Normalize every media item → video clip ───────────────
         logger.info("  Normalizing clips...")
-        clips = []
-        story_start_times = []
-        current_t = TITLE_CARD_SEC
-
-        if os.path.exists(tc_clip):
-            clips.append(tc_clip)
 
         for i, item in enumerate(media_items or []):
             if item is None:
@@ -639,7 +648,8 @@ class VideoAssembler:
         shorts = self._create_shorts(final_path, audio_path, title, video_id)
 
         # ── 6. Cleanup temp files ────────────────────────────────────
-        for tmp in [raw_video, concat_file, tc_img]:
+        cleanup = [raw_video, concat_file]
+        for tmp in cleanup:
             try:
                 if os.path.exists(tmp):
                     os.remove(tmp)

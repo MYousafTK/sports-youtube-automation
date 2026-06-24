@@ -15,7 +15,8 @@ from PIL import Image, ImageDraw, ImageFont
 import sys
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 from config import (OUTPUT_DIR, VIDEO_WIDTH, VIDEO_HEIGHT, CHANNEL_NAME,
-                    GOOGLE_CLOUD_PROJECT, GOOGLE_CLOUD_LOCATION, VEO_MODEL, ASSETS_DIR)
+                    GOOGLE_CLOUD_PROJECT, GOOGLE_CLOUD_LOCATION, VEO_MODEL, ASSETS_DIR,
+                    VEO_CLIPS_MAX, CLIPS_PER_SECTION, SECTION_CLIP_SEC)
 
 logger = logging.getLogger(__name__)
 
@@ -120,16 +121,22 @@ def _find_font(size, bold=False):
 
 
 VEO_PROMPTS = {
-    "world cup": "dramatic World Cup football match, packed stadium, players competing, cinematic broadcast",
-    "goal":      "football player scores incredible goal, crowd erupts, slow motion celebration, cinematic",
-    "match":     "intense football match action, tackles and dribbling, stadium atmosphere, broadcast style",
-    "transfer":  "professional football player running on pitch, stadium lights, cinematic sports film",
-    "player":    "elite football player dribbling through defenders, close-up action, dramatic lighting",
-    "win":       "football team celebrating victory on pitch, fans storming field, confetti, cinematic",
-    "penalty":   "penalty kick in football, goalkeeper dives, slow motion, dramatic stadium crowd",
-    "champion":  "football team lifting trophy, stadium fireworks, crowd cheering, golden hour lighting",
+    "goal":       "footballer scores spectacular goal, crowd erupts in celebration, slow motion replay, cinematic sports photography, golden hour stadium lighting",
+    "match":      "intense football match, midfield battle, dramatic tackles and skillful dribbling, packed stadium roaring crowd, broadcast camera angles",
+    "transfer":   "professional athlete running on green football pitch at dusk, stadium floodlights glowing, cinematic tracking shot, depth of field",
+    "player":     "skilled footballer sprinting with ball, dynamic close-up action, motion blur, stadium atmosphere, professional sports cinematography",
+    "win":        "football team celebrating on pitch, players hugging and cheering, stadium full of fans waving flags, confetti falling, golden light",
+    "penalty":    "goalkeeper diving to save penalty kick, dramatic slow motion, stadium crowd frozen, cinematic wide shot, intense atmosphere",
+    "champion":   "athlete lifting gleaming trophy, stadium erupts in celebration, fireworks bursting, crowd roaring, triumphant cinematic moment",
+    "goalkeeper": "athletic goalkeeper making acrobatic save, full stretch dive, slow motion, stadium crowd reaction, dramatic lighting",
+    "coach":      "football coach on sideline, intense expression, tactical hand gestures, stadium backdrop, cinematic depth of field",
+    "fans":       "passionate football fans in stadium, waving scarves and flags, roaring crowd, colourful tifo display, cinematic wide angle",
+    "stadium":    "aerial view of illuminated football stadium at night, packed stands glowing, green pitch under lights, dramatic atmosphere",
+    "training":   "professional footballer training on pitch, ball control drills, morning mist, cinematic slow motion, stadium backdrop",
+    "tackle":     "powerful football tackle in midfield, dramatic action freeze, stadium roaring, cinematic sports photography",
+    "history":    "vintage football stadium with modern overlay, nostalgic and cinematic, archival sports atmosphere, dramatic black and white tones",
 }
-VEO_DEFAULT = "professional football match in packed stadium, dynamic camera, cinematic broadcast quality"
+VEO_DEFAULT = "dynamic football action on lush green pitch, athletic players competing, packed stadium atmosphere, broadcast camera angles, cinematic depth of field, professional sports film"
 
 
 class ImageGenerator:
@@ -842,6 +849,298 @@ class ImageGenerator:
         vids = sum(1 for _, iv, _ in items if iv)
         logger.info(f"  Total: {len(items)}/{count} ({vids} video clips, {len(items)-vids} images)")
         return items
+
+    # ── Longform: section-aware clip generation ────────────────────
+
+    def _veo_prompt_from_query(self, query, story):
+        """Map a section search query to a cinematic Veo3 prompt."""
+        combined = query.lower() + " " + story.get("title", "").lower()
+        for kw, prompt in VEO_PROMPTS.items():
+            if kw in combined:
+                return prompt
+        return VEO_DEFAULT
+
+    def _normalize_clip_framed(self, input_path, output_path, seconds, add_frame=False):
+        """Normalize clip to 1920×1080@30fps. If add_frame, burn a broadcast-style border."""
+        ffmpeg, _ = _get_ffmpeg()
+        scale = (
+            f"scale={VIDEO_WIDTH}:{VIDEO_HEIGHT}:"
+            f"force_original_aspect_ratio=increase,"
+            f"crop={VIDEO_WIDTH}:{VIDEO_HEIGHT},setsar=1"
+        )
+        if add_frame:
+            # Thin neon-green broadcast frame inset 8px from edges
+            vf = f"{scale},drawbox=x=8:y=8:w=iw-16:h=ih-16:color=0x00FF57@0.55:t=4"
+        else:
+            vf = scale
+        cmd = [
+            ffmpeg, "-y",
+            "-stream_loop", "-1", "-i", input_path,
+            "-t", str(seconds),
+            "-vf", vf,
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+            "-an", "-r", "30", output_path
+        ]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            return r.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 10000
+        except Exception as e:
+            logger.warning(f"    Normalize+frame error: {e}")
+            return False
+
+    def generate_section_clips(self, query, section_idx, video_id,
+                                count=4, target_sec=22):
+        """Fetch `count` Pexels video clips for one script section.
+        Applies broadcast frame to clips from every 3rd section.
+        Hard cap: 60s total download per clip, 50 MB max file size."""
+        key = self._pexels_key()
+        results = []
+        if not key:
+            return results
+        add_frame = (section_idx % 3 == 0)  # broadcast frame on every 3rd section
+        MAX_DOWNLOAD_SEC = 60    # hard wall per clip download
+        MAX_BYTES        = 50 * 1024 * 1024  # 50 MB cap
+
+        for clip_i in range(count):
+            page = (section_idx * 3 + clip_i) % 9 + 1
+            out = os.path.join(OUTPUT_DIR, f"{video_id}_sec{section_idx}c{clip_i}.mp4")
+            tmp = out + ".tmp.mp4"
+            try:
+                resp = requests.get(
+                    "https://api.pexels.com/videos/search",
+                    headers={"Authorization": key},
+                    params={"query": query, "per_page": 5, "page": page,
+                            "orientation": "landscape", "size": "medium"},
+                    timeout=15,
+                )
+                if resp.status_code != 200:
+                    logger.warning(f"    Pexels {resp.status_code} s{section_idx}c{clip_i}")
+                    continue
+                videos = resp.json().get("videos", [])
+                if not videos:
+                    continue
+                video = videos[clip_i % len(videos)]
+                files = sorted(video.get("video_files", []),
+                               key=lambda x: x.get("width", 0), reverse=True)
+                # Prefer 1080p or 720p; skip anything with no resolution info
+                chosen = next((f for f in files
+                               if 1280 <= f.get("width", 0) <= 1920), None)
+                if not chosen:
+                    chosen = files[0] if files else None
+                if not chosen:
+                    continue
+
+                # Hard-cap: skip known giant files
+                file_size = chosen.get("file_size", 0) or 0
+                if file_size > MAX_BYTES:
+                    logger.info(f"    Skip: {file_size//1024//1024}MB file too large")
+                    # Try next smaller file
+                    chosen = next(
+                        (f for f in files
+                         if f.get("width", 0) >= 1280
+                         and (f.get("file_size") or MAX_BYTES) <= MAX_BYTES),
+                        None
+                    )
+                    if not chosen:
+                        continue
+
+                vid_resp = requests.get(chosen["link"], timeout=30, stream=True)
+                if vid_resp.status_code != 200:
+                    continue
+
+                # Download with total-time cap
+                downloaded = 0
+                dl_start = time.time()
+                timed_out = False
+                with open(tmp, "wb") as f:
+                    for chunk in vid_resp.iter_content(65536):
+                        if time.time() - dl_start > MAX_DOWNLOAD_SEC:
+                            logger.warning(f"    Download timeout s{section_idx}c{clip_i} "
+                                           f"({downloaded//1024}KB in {MAX_DOWNLOAD_SEC}s)")
+                            timed_out = True
+                            break
+                        if downloaded > MAX_BYTES:
+                            logger.info(f"    Size cap hit s{section_idx}c{clip_i}")
+                            timed_out = True
+                            break
+                        f.write(chunk)
+                        downloaded += len(chunk)
+
+                if timed_out:
+                    try:
+                        os.remove(tmp)
+                    except Exception:
+                        pass
+                    continue
+
+                frame = add_frame and clip_i == 0
+                ok = self._normalize_clip_framed(tmp, out, target_sec, add_frame=frame)
+                try:
+                    os.remove(tmp)
+                except Exception:
+                    pass
+                if ok:
+                    results.append((out, True))
+            except Exception as e:
+                logger.warning(f"    Section clip s{section_idx}c{clip_i}: {e}")
+                try:
+                    os.remove(tmp)
+                except Exception:
+                    pass
+        return results
+
+    def generate_longform_batch(self, section_queries, primary_story, video_id,
+                                 veo_count=None, clips_per_section=None):
+        """Generate 35–45 clips for a 12–15 min video.
+
+        Strategy:
+        - Fire `veo_count` Veo3 requests (for sections 0, mid, 2/3 of way through)
+        - Fetch `clips_per_section` Pexels clips per section (all sections, sequential)
+        - Poll Veo3 while Pexels downloads are happening
+        - Return flat list of (path, is_video, story) in section order
+
+        Falls back to broadcast slide ONLY if a section gets zero Pexels clips.
+        """
+        if veo_count is None:
+            veo_count = VEO_CLIPS_MAX
+        if clips_per_section is None:
+            clips_per_section = CLIPS_PER_SECTION
+
+        num_sections = len(section_queries)
+        logger.info(f"\n🎨 STEP 4: Generating {num_sections} sections × {clips_per_section} clips "
+                    f"(+{veo_count} Veo3)...")
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+        # Which sections get a Veo3 clip (hook, early-middle, late-middle)
+        veo_indices = []
+        if veo_count > 0 and num_sections > 0:
+            veo_indices = [0]
+            if num_sections >= 4 and veo_count >= 2:
+                veo_indices.append(num_sections // 3)
+            if num_sections >= 6 and veo_count >= 3:
+                veo_indices.append(num_sections * 2 // 3)
+            veo_indices = sorted(set(veo_indices))[:veo_count]
+
+        # ── Phase 1: fire Veo3 requests ──────────────────────────────────────
+        token = None
+        veo_ops   = {}   # section_idx → op_name
+        veo_paths = {}   # section_idx → output_path
+
+        if veo_indices:
+            try:
+                token = self._veo_token()
+                for sec_idx in veo_indices:
+                    q = section_queries[sec_idx] if sec_idx < num_sections else ""
+                    vp = self._veo_prompt_from_query(q, primary_story)
+                    out = os.path.join(OUTPUT_DIR, f"{video_id}_veo_s{sec_idx}.mp4")
+                    try:
+                        op = self._veo_start_rest(vp, token, duration=8)
+                        veo_ops[sec_idx]   = op
+                        veo_paths[sec_idx] = out
+                        logger.info(f"  [veo s{sec_idx}] started: {vp[:55]}...")
+                    except Exception as e:
+                        logger.warning(f"  [veo s{sec_idx}] start failed: {e}")
+            except Exception as e:
+                logger.warning(f"  Veo token error: {e} — skipping Veo3")
+
+        # ── Phase 2: fetch Pexels clips (sequential, while Veo polls) ────────
+        section_clips = {}  # section_idx → [(path, is_video)]
+        for sec_idx, query in enumerate(section_queries):
+            logger.info(f"  Section {sec_idx+1}/{num_sections}: {query[:55]}...")
+            clips = self.generate_section_clips(
+                query, sec_idx, video_id,
+                count=clips_per_section, target_sec=SECTION_CLIP_SEC
+            )
+            if not clips:
+                fallback_q = PEXELS_VIDEO_DEFAULTS[sec_idx % len(PEXELS_VIDEO_DEFAULTS)]
+                logger.info(f"    → 0 clips, fallback query: {fallback_q[:45]}")
+                clips = self.generate_section_clips(
+                    fallback_q, sec_idx, video_id, count=2, target_sec=SECTION_CLIP_SEC
+                )
+            section_clips[sec_idx] = clips
+            logger.info(f"    → {len(clips)} clip(s)")
+
+        # ── Phase 3: poll Veo3 ────────────────────────────────────────────────
+        veo_results = {}  # section_idx → bool
+        if veo_ops and token:
+            poll_url = (
+                f"https://{GOOGLE_CLOUD_LOCATION}-aiplatform.googleapis.com/v1/"
+                f"projects/{GOOGLE_CLOUD_PROJECT}/locations/{GOOGLE_CLOUD_LOCATION}/"
+                f"publishers/google/models/{VEO_MODEL}:fetchPredictOperation"
+            )
+            poll_hdrs = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+            pending = dict(veo_ops)
+            max_wait = 900
+            waited   = 0
+            logger.info(f"  Polling {len(pending)} Veo3 ops (max {max_wait}s)...")
+            while pending and waited < max_wait:
+                time.sleep(15)
+                waited += 15
+                done_now = []
+                for sec_idx, op_name in list(pending.items()):
+                    try:
+                        r = requests.post(poll_url, headers=poll_hdrs,
+                                          json={"operationName": op_name}, timeout=60)
+                        r.raise_for_status()
+                        d = r.json()
+                        if d.get("done"):
+                            done_now.append((sec_idx, d))
+                    except Exception as e:
+                        logger.warning(f"    [veo s{sec_idx}] poll: {e}")
+                for sec_idx, d in done_now:
+                    pending.pop(sec_idx)
+                    if "error" in d:
+                        logger.warning(f"    [veo s{sec_idx}] error: {d['error']}")
+                        veo_results[sec_idx] = False
+                        continue
+                    try:
+                        vbytes = self._veo_extract_bytes(d, token)
+                        raw = veo_paths[sec_idx] + ".raw.mp4"
+                        with open(raw, "wb") as f:
+                            f.write(vbytes)
+                        ok = self._normalize_clip(raw, veo_paths[sec_idx], 8)
+                        try:
+                            os.remove(raw)
+                        except Exception:
+                            pass
+                        veo_results[sec_idx] = ok
+                        logger.info(f"    [veo s{sec_idx}] ✅ at {waited}s")
+                    except Exception as e:
+                        logger.warning(f"    [veo s{sec_idx}] save: {e}")
+                        veo_results[sec_idx] = False
+                if pending:
+                    logger.info(f"    {waited}s, {len(pending)} Veo3 still pending")
+            for sec_idx in list(pending.keys()):
+                logger.warning(f"    [veo s{sec_idx}] timed out")
+                veo_results[sec_idx] = False
+
+        # ── Phase 4: assemble flat clip list ─────────────────────────────────
+        all_items = []
+        for sec_idx, query in enumerate(section_queries):
+            # Veo3 clip first (if succeeded)
+            vpath = veo_paths.get(sec_idx)
+            if vpath and veo_results.get(sec_idx) and os.path.exists(vpath):
+                all_items.append((vpath, True, primary_story))
+
+            # Pexels clips
+            pex = section_clips.get(sec_idx, [])
+            for path, is_video in pex:
+                if os.path.exists(path):
+                    all_items.append((path, is_video, primary_story))
+
+            # Absolute last resort: broadcast slide (only if section got ZERO clips)
+            if not pex and not (vpath and veo_results.get(sec_idx)):
+                logger.warning(f"  s{sec_idx}: zero clips — using broadcast slide fallback")
+                base = os.path.join(OUTPUT_DIR, f"{video_id}_sec{sec_idx}_fb")
+                path, is_video = self._fallback_media_item(primary_story, sec_idx, base)
+                if path:
+                    all_items.append((path, is_video, primary_story))
+
+        vids = sum(1 for _, iv, _ in all_items if iv)
+        logger.info(f"  Total: {len(all_items)} clips ({vids} video, "
+                    f"{len(all_items)-vids} image), "
+                    f"{sum(1 for s in veo_results.values() if s)} Veo3 succeeded")
+        return all_items
 
     # ── Public: thumbnail ──────────────────────────────────────────
     def generate_thumbnail(self, title, video_id):

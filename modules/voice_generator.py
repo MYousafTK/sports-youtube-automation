@@ -45,9 +45,11 @@ class VoiceGenerator:
     # ─────────────────────────────────────────
     # PRIMARY: edge-tts (Microsoft - 100% Free)
     # Very natural voices, no API key needed
-    # Voices: en-US-ChristopherNeural (news)
-    #         en-GB-RyanNeural (British)
-    #         en-US-GuyNeural (energetic)
+    # Voices: en-US-AndrewNeural (warm sports anchor) ← current
+    #         en-GB-RyanNeural (British authoritative)
+    #         en-US-ChristopherNeural (deep news reader)
+    #         en-US-EricNeural (energetic sports)
+    #         en-US-GuyNeural (punchy highlights)
     # ─────────────────────────────────────────
     async def generate_edge_tts(self, text, output_path):
         """Generate voice using Microsoft edge-tts - completely free"""
@@ -162,9 +164,17 @@ class VoiceGenerator:
                 return output_path
             logger.info("  🔄 ElevenLabs failed — falling back to edge-tts...")
 
-        # edge-tts (free, high quality)
+        # edge-tts (free, high quality) — retry up to 3 times, 10s apart
+        import time as _time
         logger.info(f"  🎤 Using edge-tts voice: {TTS_VOICE}")
-        success = asyncio.run(self.generate_edge_tts(script_text, output_path))
+        success = False
+        for attempt in range(1, 4):
+            success = asyncio.run(self.generate_edge_tts(script_text, output_path))
+            if success:
+                break
+            if attempt < 3:
+                logger.info(f"  ↩️  edge-tts attempt {attempt} failed — retrying in 10s...")
+                _time.sleep(10)
 
         if not success:
             logger.info("  🔄 Falling back to gTTS...")

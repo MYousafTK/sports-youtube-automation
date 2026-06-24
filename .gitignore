@@ -13,8 +13,9 @@ assets/logo.png
 assets/subscribe_bug.png
 
 # ── Brand video assets (add your own, do not commit) ────────
-assets/FanOrbit-Intro.mp4
-assets/FanOrbit-Outro.mp4
+assets/FanOrbit*.mp4
+assets/FanOrbit *.mp4
+assets/*.png
 
 # ── Python ──────────────────────────────────────────────────
 __pycache__/
